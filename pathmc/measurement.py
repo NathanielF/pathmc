@@ -32,7 +32,7 @@ Conventions follow lavaan's ``sem()``/``cfa()`` defaults:
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from pathmc.parse import Regression, ResidualCov, Spec, Term
+from pathmc.parse import Measurement, Regression, ResidualCov, Spec, Term
 
 __all__: list[str] = []
 
@@ -194,7 +194,31 @@ def expand_measurements(spec: Spec, identification: str = "marker") -> Spec:
         for rc in spec.residual_covs
         if not (rc.var1 == rc.var2 and rc.var1 in sem_vars)
     ]
-    return replace(spec, regressions=regressions, residual_covs=residual_covs)
+    # Record the resolved scale on the =~ nodes, so expanding again (with any
+    # identification) and measurement_info() see the same markers.
+    measurements = [
+        Measurement(
+            factor=m.factor,
+            indicators=[
+                replace(t, fixed_value=1.0)
+                if t.variable == info.markers[m.factor] and t.fixed_value is None
+                else t
+                for t in m.indicators
+            ],
+            free=frozenset(
+                t.variable
+                for t in m.indicators
+                if t.variable != info.markers[m.factor] and t.fixed_value is None
+            ),
+        )
+        for m in spec.measurements
+    ]
+    return replace(
+        spec,
+        regressions=regressions,
+        residual_covs=residual_covs,
+        measurements=measurements,
+    )
 
 
 def endogenous_factors(spec: Spec) -> set[str]:
@@ -292,3 +316,144 @@ def identification_warnings(spec: Spec, identification: str = "marker") -> list[
             "indicators."
         )
     return messages
+
+
+def sem_variables(spec: Spec) -> set[str]:
+    """Factors and their observed indicators: the measurement-model variables."""
+    if not spec.measurements:
+        return set()
+    factors = {m.factor for m in spec.measurements}
+    indicators = {t.variable for m in spec.measurements for t in m.indicators}
+    return factors | indicators
+
+
+def path_residual_covs(spec: Spec) -> list[ResidualCov]:
+    """``~~`` statements among observed path variables only.
+
+    Covariances that touch a factor or an indicator are pairwise
+    measurement-model covariances, not LKJ blocks; see
+    :attr:`pathmc.graph.GraphInfo.residual_pairs`.
+    """
+    sem_vars = sem_variables(spec)
+    if not sem_vars:
+        return list(spec.residual_covs)
+    return [
+        rc
+        for rc in spec.residual_covs
+        if rc.var1 not in sem_vars and rc.var2 not in sem_vars
+    ]
+
+
+def unit_variance_factors(spec: Spec) -> set[str]:
+    """Factors with no fixed loading, whose (disturbance) variance is fixed at 1.
+
+    Read from an expanded spec, where a marker loading is a fixed term. This
+    covers every factor under ``identification="std_lv"`` and a factor whose
+    loadings were all freed with ``NA*`` under marker identification.
+    """
+    indicators = {
+        m.factor: {t.variable for t in m.indicators} for m in spec.measurements
+    }
+    scaled = {
+        term.variable
+        for reg in spec.regressions
+        for term in reg.terms
+        if term.variable in indicators
+        and reg.lhs in indicators[term.variable]
+        and term.fixed_value is not None
+    }
+    return set(indicators) - scaled
+
+
+def sign_anchors(spec: Spec) -> dict[str, set[str]]:
+    """Indicators whose loading carries the sign of a unit-variance factor.
+
+    With the factor variance fixed at 1, ``(F, loadings)`` and
+    ``(-F, -loadings)`` fit equally well. The first indicator's loading is
+    kept positive (``lambda_marker_{factor}``) so the posterior has one
+    mode. Read from an expanded spec.
+
+    Returns
+    -------
+    dict[str, set[str]]
+        Anchor indicator to the factors it signs.
+    """
+    unit = unit_variance_factors(spec)
+    anchors: dict[str, set[str]] = {}
+    for m in spec.measurements:
+        if m.factor in unit:
+            anchors.setdefault(m.indicators[0].variable, set()).add(m.factor)
+    return anchors
+
+
+@dataclass(frozen=True)
+class FactorAnchor:
+    """The loading that carries a factor's sign, and its scale when fixed.
+
+    Attributes
+    ----------
+    indicator : str
+        The anchoring indicator: an observed variable or, in a second-order
+        model, another factor.
+    fixed : float | None
+        The anchor's fixed loading under marker identification, or ``None``
+        when the factor's (disturbance) variance is fixed at 1 instead.
+    """
+
+    indicator: str
+    fixed: float | None
+
+
+def factor_anchors(spec: Spec) -> dict[str, FactorAnchor]:
+    """The anchor of every factor, read from an expanded spec.
+
+    A factor with a fixed loading is anchored by its first non-zero fixed
+    loading (the marker). A unit-variance factor is anchored by its first
+    indicator, whose loading is reported positive.
+
+    Raises
+    ------
+    ValueError
+        If every fixed loading of a factor is 0, which leaves its scale
+        unidentified.
+    """
+    unit = unit_variance_factors(spec)
+    anchors: dict[str, FactorAnchor] = {}
+    for m in spec.measurements:
+        if m.factor in unit:
+            anchors[m.factor] = FactorAnchor(m.indicators[0].variable, None)
+            continue
+        scaled = [t for t in m.indicators if t.fixed_value]
+        if not scaled:
+            raise ValueError(
+                f"Every fixed loading of factor '{m.factor}' is 0, so nothing "
+                "sets its scale. Fix one loading at a non-zero value, or free "
+                "them all (NA*) so its variance is fixed at 1."
+            )
+        value = scaled[0].fixed_value
+        assert value is not None
+        anchors[m.factor] = FactorAnchor(scaled[0].variable, float(value))
+    return anchors
+
+
+def rescaled_equations(spec: Spec) -> set[str]:
+    """Equations whose free coefficients are sampled on the unit-factor scale.
+
+    These are the equations of factors and of every variable with a free
+    coefficient on a factor (an anchor loading is sampled on its own).
+    Read from an expanded spec.
+    """
+    anchors = factor_anchors(spec)
+    rescaled: set[str] = set()
+    for reg in spec.regressions:
+        if reg.lhs in anchors:
+            rescaled.add(reg.lhs)
+            continue
+        for term in reg.terms:
+            if (
+                term.variable in anchors
+                and term.fixed_value is None
+                and anchors[term.variable].indicator != reg.lhs
+            ):
+                rescaled.add(reg.lhs)
+    return rescaled

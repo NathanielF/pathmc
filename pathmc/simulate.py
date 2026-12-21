@@ -1597,33 +1597,39 @@ def _residual_predictive_sample_kwargs(
     graph_info: GraphInfo,
     intervened: dict[str, float | np.ndarray],
 ) -> dict[str, Any]:
-    """Resample residual-block joints and keep noisy descendant draws.
+    """Resample endogenous trace RVs so predictive draws follow ``do()``.
 
     The estimation model observes block members, so predictive ``do()``
-    samples a generative sibling. Those joints, and any non-intervened
-    endogenous free RVs, must be listed in ``sample_vars``: a posterior
-    that already contains them would otherwise freeze the estimation draws.
-    ``var_names`` keeps the noisy block slices in the posterior predictive.
+    samples a generative sibling. Those joints, any non-intervened
+    endogenous free RVs (stochastic latents) and the imputed rows of
+    partially observed outcomes must be listed in ``sample_vars``: a
+    posterior that already contains them would otherwise freeze the
+    estimation draws. ``var_names`` keeps every endogenous variable in the
+    posterior predictive. Returns no kwargs when nothing needs resampling.
     """
     joint_names = set(getattr(gen_model, "_pathmc_block_joint_rvs", ()))
-    if not joint_names:
-        return {}
     free_names = {rv.name for rv in do_model.free_RVs}
+    # Imputed rows of a partially observed endogenous variable are trace RVs
+    # too; leaving them out freezes the missing rows at their fitted values.
+    imputed = {
+        f"{var}_unobserved"
+        for var in graph_info.endogenous
+        if f"{var}_unobserved" in free_names
+    }
     resample = [
         name
         for name in sorted(free_names)
-        if name in joint_names or name in graph_info.endogenous
+        if name in joint_names or name in graph_info.endogenous or name in imputed
     ]
+    if not resample:
+        return {}
     # The sibling owns its own data nodes, so PyMC treats posterior
     # coefficients as stale unless they are explicitly frozen.
-    freeze = [
-        name
-        for name in sorted(free_names)
-        if name not in joint_names and name not in graph_info.endogenous
-    ]
+    freeze = [name for name in sorted(free_names) if name not in resample]
     var_names = []
     for var in graph_info.topological_order:
-        if var not in graph_info.endogenous or var in intervened:
+        reported = var in graph_info.endogenous or var in graph_info.latent_factors
+        if not reported or var in intervened:
             continue
         if var in do_model.named_vars:
             var_names.append(var)
@@ -1839,6 +1845,13 @@ def run_do_pymc(
             mu_name = f"mu_{var}"
             if mu_name in gen_model.named_vars:
                 keys.append(mu_name)
+        elif var in graph_info.latent_factors and var in gen_model.named_vars:
+            # Factors are named RVs (or joint slices) that indicators read;
+            # an exogenous factor has no structural mean to replace.
+            keys.append(var)
+            mu_name = f"mu_{var}"
+            if mu_name in gen_model.named_vars:
+                keys.append(mu_name)
         elif var in latent and families.get(var, "gaussian") == "latent_normal":
             # Descendants read the stochastic latent's own RV, not mu_{var}.
             keys.append(var)
@@ -1896,6 +1909,12 @@ def run_do_pymc(
             if observed_endogenous and not set and observed_outcome is not None
             else None
         )
+        # Mean queries read structural means, never per-row factor draws, so
+        # they agree whether or not the fit sampled factor scores.
+        for var in sorted(graph_info.latent_factors & graph_info.exogenous):
+            if var not in set and var in do_model.named_vars:
+                node = do_model[var]
+                expr_replacements[node] = pt.zeros(N, dtype=node.dtype)
         with do_model:
             for var in graph_info.topological_order:
                 if var in graph_info.endogenous and var not in set:
@@ -1966,6 +1985,8 @@ def run_do_pymc(
         for var in graph_info.topological_order:
             if var in set:
                 data_vars[var] = _broadcast_intervention(ones, set[var], N)
+            elif var in graph_info.latent_factors and var in graph_info.exogenous:
+                data_vars[var] = _broadcast_intervention(ones, 0.0, N)
             elif var in graph_info.exogenous:
                 if var in categorical_vars:
                     continue
@@ -2004,7 +2025,9 @@ def run_do_pymc(
     extra_det_names = [
         f"mu_{var}"
         for var in graph_info.topological_order
-        if var not in set and (var in latent or var in block_vars)
+        if var not in set
+        and (var in latent or var in block_vars)
+        and f"mu_{var}" in do_model.named_vars
     ]
     if extra_det_names:
         posterior_ds = _fill_missing_posterior_rvs(posterior(idata), do_model, N)
@@ -2023,7 +2046,7 @@ def run_do_pymc(
     for var in graph_info.topological_order:
         if var in set:
             predictive_vars[var] = _broadcast_intervention(ones, set[var], N)
-        elif var in graph_info.exogenous:
+        elif var in graph_info.exogenous and var not in graph_info.latent_factors:
             if var in categorical_vars:
                 continue
             predictive_vars[var] = ones * _business_exog_value(

@@ -95,12 +95,13 @@ from pathmc.panel import (
 )
 from pathmc._warnings import _user_stacklevel
 from pathmc.measurement import (
-    IDENTIFICATIONS,
+    _check_identification,
     endogenous_factors,
     expand_measurements,
     identification_warnings,
 )
 from pathmc.parse import Spec, parse_spec
+from pathmc.sem import check_formulation, compile_marginal
 from pathmc.refute import PlaceboRefutationResult, refute_placebo as _refute_placebo
 from pathmc.sensitivity import SensitivityResult, compute_sensitivity
 from pathmc.scaling import (
@@ -540,10 +541,13 @@ class PathModel:
         *,
         initial_internal: Mapping[str, np.ndarray] | None = None,
         initial_explicit: bool = False,
+        formulation: str | None = None,
     ) -> None:
         from pathmc.priors import default_priors, merge_priors
 
         self._spec = spec
+        # "marginal" or "conditional" for a measurement model, None otherwise.
+        self._formulation = formulation
         self._graph_info = graph_info
         self._data = data
         self._panel_info = panel_info
@@ -627,6 +631,16 @@ class PathModel:
                 f"m = pathmc.model(spec, data=df)"
             )
 
+    def _reject_measurement_model(self, method_name: str) -> None:
+        """Raise for a method that does not yet account for latent factors."""
+        if self._graph_info.latent_factors:
+            raise NotImplementedError(
+                f"{method_name}() is not supported for measurement models (=~) "
+                "yet: it assumes every variable without an equation is "
+                "observed. Use do() for interventional queries, or fit the "
+                f"structural part without '=~' to run {method_name}()."
+            )
+
     def _require_fitted(self, method_name: str) -> xr.DataTree:
         """Return the posterior DataTree, or raise if not fitted.
 
@@ -662,10 +676,8 @@ class PathModel:
             replay_states=self._frozen_basis_states,
         )
 
-        block_vars = (
-            set().union(*self._graph_info.residual_blocks)
-            if self._graph_info.residual_blocks
-            else set()
+        block_vars = set().union(
+            *self._graph_info.residual_blocks, *self._graph_info.pair_blocks
         )
 
         scan_info = getattr(self._gen_model, "_pathmc_panel_scan", None)
@@ -691,7 +703,17 @@ class PathModel:
                     )
                 observations[var] = vals
 
-        if observations:
+        if self._formulation == "marginal":
+            # The conditional model stays the generative model behind do()
+            # and simulate(); estimation integrates the factors out.
+            self._pymc_model = compile_marginal(
+                self._spec,
+                self._data,
+                self._graph_info,
+                self._families,
+                self._priors,
+            )
+        elif observations:
             self._pymc_model = pm.observe(self._gen_model, observations)
         else:
             self._pymc_model = self._gen_model
@@ -1885,8 +1907,11 @@ class PathModel:
         """
         assert self._gen_model is not None
         assert self._data is not None
+        observed_pairs = any(
+            block - self._latent for block in self._graph_info.pair_blocks
+        )
         if (
-            not self._graph_info.residual_blocks
+            not (self._graph_info.residual_blocks or observed_pairs)
             or getattr(self._gen_model, "_pathmc_panel_scan", None) is not None
         ):
             return self._gen_model
@@ -2119,6 +2144,7 @@ class PathModel:
             Verdict (``.falsified``, ``.falsifiable``), permutation
             p-values, per-test local violations, and a ``.plot()`` helper.
         """
+        self._reject_measurement_model("falsify")
         self._require_data("falsify")
         assert self._data is not None
         return _falsify_graph(
@@ -2259,6 +2285,7 @@ class PathModel:
         NotImplementedError
             If the model is a panel model (not yet supported).
         """
+        self._reject_measurement_model("refute_placebo")
         self._require_fitted("refute_placebo")
         return _refute_placebo(
             self,
@@ -2684,6 +2711,7 @@ class PathModel:
         NotImplementedError
             If the model is a panel model.
         """
+        self._reject_measurement_model("counterfactual")
         idata = self._require_fitted("counterfactual")
         if self._panel_info is not None:
             raise NotImplementedError(
@@ -3048,6 +3076,7 @@ class PathModel:
         ValueError
             If the ranges are invalid or ``n_grid < 2``.
         """
+        self._reject_measurement_model("sensitivity")
         self._require_fitted("sensitivity")
 
         all_vars = self._graph_info.exogenous | self._graph_info.endogenous
@@ -3361,7 +3390,6 @@ def _prepare_measurement_model(
     spec: Spec,
     families: dict[str, str] | None,
     *,
-    data: IntoFrame | None,
     panel: dict[str, str] | None,
     pooling: str | dict | None,
     scaling: Scaling | ScalingFactors | None,
@@ -3379,19 +3407,48 @@ def _prepare_measurement_model(
                 f"{name}= is not supported with measurement models (=~) yet. "
                 f"Remove {name}=, or fit the structural part without '=~'."
             )
-    if data is not None:
-        raise NotImplementedError(
-            "Fitting measurement models (=~) is not available yet; this "
-            "version supports data-free exploration. Call "
-            "pathmc.model(spec) without data= to inspect the graph, "
-            "equations and identification."
-        )
     for message in identification_warnings(spec, identification):
         warnings.warn(message, UserWarning, stacklevel=_user_stacklevel())
     merged = dict(families or {})
     for factor in endogenous_factors(spec):
         merged.setdefault(factor, "latent_normal")
-    return expand_measurements(spec, identification), merged
+    expanded = expand_measurements(spec, identification)
+    _reject_nonlinear_factor_terms(expanded)
+    return expanded, merged
+
+
+def _reject_nonlinear_factor_terms(spec: Spec) -> None:
+    """Raise for a factor inside a nonlinear term or a categorical factor equation.
+
+    Interactions and transforms of a factor make its indicators nonlinear in
+    the factor, and a factor equation has no intercept to anchor a
+    categorical baseline. Neither is supported in v1.
+    """
+    factors = {m.factor for m in spec.measurements}
+    for reg in spec.regressions:
+        for term in reg.terms:
+            if reg.lhs in factors and term.categorical is not None:
+                raise NotImplementedError(
+                    f"The equation of factor '{reg.lhs}' has the categorical "
+                    f"predictor '{term.variable}', which is not supported yet. "
+                    "Encode it as numeric indicator columns."
+                )
+            if (
+                term.interaction_of is None
+                and term.transform is None
+                and (term.basis is None and term.lag_of is None)
+            ):
+                continue
+            touched = sorted(set(_scan_term_base_vars(term)) & factors)
+            if term.basis is not None and term.basis.variable in factors:
+                touched.append(term.basis.variable)
+            if touched:
+                raise NotImplementedError(
+                    f"The '{reg.lhs}' equation uses factor(s) {touched} inside "
+                    f"'{term.variable}', a nonlinear term. Latent interactions "
+                    "and transforms of factors are not supported yet; use the "
+                    "factor as a plain term."
+                )
 
 
 def model(
@@ -3406,6 +3463,7 @@ def model(
     *,
     initial: Mapping[str, Any] | None = None,
     identification: str = "marker",
+    formulation: str | None = None,
     _initial_internal: Mapping[str, np.ndarray] | None = None,
     **kwargs: Any,
 ) -> PathModel:
@@ -3499,6 +3557,15 @@ def model(
         each factor at 1; write ``NA*y1`` to free it. ``"std_lv"`` frees
         every loading and fixes factor variances at 1. Ignored for models
         without ``=~``.
+    formulation : {"marginal", "conditional"} | None
+        Likelihood of a measurement model (``=~``). ``"marginal"`` (default)
+        integrates the factors out and fits one multivariate normal per row,
+        as lavaan and blavaan do; it needs a linear Gaussian model with
+        complete rows. ``"conditional"`` samples a score for every factor and
+        row, which allows missing values and any term the compiler supports.
+        Both create the same named parameters, and ``do()`` and
+        ``simulate()`` use the conditional generative model either way. Only
+        valid for models with ``=~``.
 
     _initial_internal
         Private. Refit passes already-normalized model-unit arrays when
@@ -3537,17 +3604,19 @@ def model(
     spec = parse_spec(spec_string)
     _reject_within_block_directed_edges(spec, caller="model")
     latent_set = set(latent) if latent is not None else set()
-    if identification not in IDENTIFICATIONS:
-        raise ValueError(
-            f"Unknown identification '{identification}'. Use 'marker' (fix "
-            "the first loading of each factor at 1) or 'std_lv' (fix factor "
-            "variances at 1)."
-        )
+    _check_identification(identification)
+    if formulation is not None:
+        check_formulation(formulation)
+        if not spec.measurements:
+            raise ValueError(
+                "formulation= applies to measurement models only, and this "
+                "specification has no '=~' statement. Omit formulation=."
+            )
     if spec.measurements:
+        formulation = formulation or "marginal"
         spec, families = _prepare_measurement_model(
             spec,
             families,
-            data=data,
             panel=panel,
             pooling=pooling,
             scaling=scaling,
@@ -3562,6 +3631,13 @@ def model(
         categorical_vars = fit_categorical_terms(spec, nw_data)
     graph_info = build_graph(spec, latent=latent_set, identification=identification)
     latent_set |= graph_info.latent_factors
+    if nw_data is not None:
+        clashes = sorted(graph_info.latent_factors & set(nw_data.columns))
+        if clashes:
+            raise ValueError(
+                f"Factor(s) {clashes} are also data columns, but a factor is "
+                "unobserved. Rename the factor or drop the column."
+            )
 
     has_lag_terms = any(
         term.lag_of is not None for reg in spec.regressions for term in reg.terms
@@ -3668,6 +3744,7 @@ def model(
         scaling_factors=scaling_factors,
         initial_internal=compiled_initial,
         initial_explicit=initial is not None or _initial_internal is not None,
+        formulation=formulation,
     )
     path_model._construction = {
         "spec_string": spec_string,
@@ -3678,6 +3755,7 @@ def model(
         "scaling": scaling,
         "initial": initial,
         "identification": identification,
+        "formulation": formulation,
         # Recorded for completeness only. _refit_permuted intentionally
         # rebuilds with the current merged self._priors (not this original
         # arg) so priors changed via set_priors() are honored on refit.
@@ -3726,7 +3804,26 @@ def _public_param_name(gen_model: pm.Model, name: str) -> str:
     for centered, (offset_name, _, _) in _noncentered_mapping(gen_model).items():
         if name == offset_name:
             return centered
+    layout = getattr(gen_model, "_pathmc_scale_layout", None)
+    if layout is not None:
+        return layout.reported_names().get(name, name)
     return name
+
+
+def _realize_factor_scales(
+    gen_model: pm.Model, params: dict[str, Any]
+) -> dict[str, Any]:
+    """Turn reported measurement-model parameters into the raw ones sampled.
+
+    ``simulate()`` takes reported loadings, factor SDs and correlations; the
+    model samples them on the unit-factor scale (:mod:`pathmc.factor_scale`).
+    """
+    from pathmc.factor_scale import raw_params
+
+    layout = getattr(gen_model, "_pathmc_scale_layout", None)
+    if layout is None:
+        return params
+    return raw_params(params, layout)
 
 
 def _realize_noncentered_params(
@@ -3780,6 +3877,8 @@ def simulate(
     pooling: str | dict | None = None,
     scaling: Scaling | ScalingFactors | None = None,
     random_seed: int | np.random.Generator | None = None,
+    *,
+    identification: str = "marker",
 ) -> IntoFrameT:
     """Simulate data from a pathmc model with known parameter values.
 
@@ -3920,6 +4019,16 @@ def simulate(
     ['X', 'Y']
     """
     spec = parse_spec(spec_string)
+    _check_identification(identification)
+    if spec.measurements:
+        spec, families = _prepare_measurement_model(
+            spec,
+            families,
+            panel=panel,
+            pooling=pooling,
+            scaling=scaling,
+            identification=identification,
+        )
     latent_set = set(latent) if latent else set()
     endogenous_lhs = [reg.lhs for reg in spec.regressions]
     endo_set = set(endogenous_lhs)
@@ -3930,7 +4039,8 @@ def simulate(
     from pathmc.categorical import fit_categorical_terms
 
     categorical_vars = fit_categorical_terms(spec, nw_data)
-    graph_info = build_graph(spec, latent=latent_set)
+    graph_info = build_graph(spec, latent=latent_set, identification=identification)
+    latent_set |= graph_info.latent_factors
 
     panel_info: PanelInfo | None = None
     if panel is not None:
@@ -4042,6 +4152,7 @@ def simulate(
         all_rv_names - endo_rv_names - innovation_rv_names - block_joint_rvs
     )
 
+    params = _realize_factor_scales(gen_model, params)
     params, singular_values = _realize_noncentered_params(gen_model, params)
 
     missing = param_rv_names - set(params.keys())
@@ -4192,8 +4303,18 @@ def simulate(
         if v in latent_set and v not in endo_rv_names and f"mu_{v}" in det_names
     ]
 
+    # Exogenous factors are drawn too, so simulate-and-recover can compare
+    # factor scores with the truth.
+    exogenous_factors = [
+        v
+        for v in graph_info.topological_order
+        if v in graph_info.latent_factors and v in graph_info.exogenous
+    ]
+    latent_det_vars += exogenous_factors
     vars_to_draw = [fixed_model[var] for var in endo_order]
-    latent_det_tensors = [fixed_model[f"mu_{v}"] for v in latent_det_vars]
+    latent_det_tensors = [
+        fixed_model[v if v in exogenous_factors else f"mu_{v}"] for v in latent_det_vars
+    ]
 
     all_to_draw = vars_to_draw + latent_det_tensors
     drawn = pm.draw(all_to_draw, random_seed=random_seed)
@@ -4227,6 +4348,8 @@ def simulate_params_template(
     families: dict[str, str] | None = None,
     latent: list[str] | set[str] | None = None,
     scaling: Scaling | ScalingFactors | None = None,
+    *,
+    identification: str = "marker",
 ) -> dict[str, Any]:
     """List every parameter ``simulate()`` requires for a specification.
 
@@ -4321,6 +4444,16 @@ def simulate_params_template(
     {'kind': 'vector', 'shape': (3,), 'dtype': 'float64'}
     """
     spec = parse_spec(spec_string)
+    _check_identification(identification)
+    if spec.measurements:
+        spec, families = _prepare_measurement_model(
+            spec,
+            families,
+            panel=panel,
+            pooling=pooling,
+            scaling=scaling,
+            identification=identification,
+        )
     _reject_within_block_directed_edges(spec, caller="simulate_params_template")
     validate_scaling_config(scaling)
     latent_set = set(latent) if latent else set()
@@ -4329,7 +4462,8 @@ def simulate_params_template(
     from pathmc.categorical import fit_categorical_terms
 
     fit_categorical_terms(spec, nw_data)
-    graph_info = build_graph(spec, latent=latent_set)
+    graph_info = build_graph(spec, latent=latent_set, identification=identification)
+    latent_set |= graph_info.latent_factors
 
     has_lag_terms = any(
         term.lag_of is not None for reg in spec.regressions for term in reg.terms
@@ -4417,4 +4551,12 @@ def simulate_params_template(
         _record(rv.name, rv)
     for centered in mapping:
         _record(centered, gen_model[centered])
+    layout = getattr(gen_model, "_pathmc_scale_layout", None)
+    if layout is not None:
+        # Measurement models sample raw, unit-factor-scale parameters; the
+        # template lists the reported ones simulate() takes instead.
+        for raw_name, reported in layout.reported_names().items():
+            template.pop(raw_name, None)
+            node = gen_model[reported if reported in gen_model.named_vars else raw_name]
+            _record(reported, node)
     return template
